@@ -1,0 +1,152 @@
+我已读取 v1.0.2 的完整任务书正文及 P0 落点对照、机械检查和授权草案，并核对了关键步骤之间的交叉引用。
+先说总体进展：v1.0.2 已经解决了上一轮 P0-1 的两项主要矛盾，也实质性消除了 P0-2 的共享文件覆盖竞态。 118/118 机械检查结果与正文所列版本、字节数和 SHA-256 一致。
+不过，我发现 P0-3 还有一个会影响既有资源的边界情况；另外，封存后伴随件的自校验描述需要澄清。因此本轮还不能直接签发。
+一、三项 P0 逐项裁定
+P0-1：封存后复核与快照 SHA 校验链
+主体修复通过
+这次的设计基本解决了上一轮的问题：
+最终报告在 S13 内明确写入 PENDING，不再声称已经完成封存后预算复核。
+S13 完成后，Windows 编排器执行只读预算复核。
+budget-post-seal.json 和 post-seal-addendum.md 作为 ZIP 外伴随件交付。
+明确不修改已封 ZIP，也不事后修改已封 MANIFEST。
+冻结步骤生成独立的 frozen-budget-snapshot.sha256，S13 通过 sha256sum -c 校验，再进行 20GB 断言。
+这符合上一轮建议的方案一。
+但仍有两个小问题需要收尾。
+问题 A：addendum 自身 SHA-256 的表述存在自引用问题。
+02 和 §3.7 都要求 post-seal-addendum.md 包含：
+budget-post-seal.json 的 SHA-256；
+addendum 自身 SHA-256。
+同时又要求生成独立的 post-seal-addendum.md.sha256。
+如果「addendum 自身 SHA-256」指的是在 Markdown 正文内部写入自身完整 SHA-256，那么会产生自引用：写入哈希后文件内容改变，哈希也随之改变。
+建议明确规定：
+post-seal-addendum.md 正文记录 budget-post-seal.json 的 SHA-256。
+addendum 自身 SHA-256 只记录在独立的 post-seal-addendum.md.sha256 中。
+不在 addendum 正文中嵌入自身 SHA-256。
+验收时对 addendum 执行 sha256sum -c。
+问题 B：sha256sum -c 的工作目录需要明确。
+当前要求读取：
+08-budget/frozen-budget-snapshot.sha256
+并执行：
+sha256sum -c frozen-budget-snapshot.sha256
+但回执格式中使用的是相对文件名 frozen-budget-snapshot.json。如果执行时工作目录不是 08-budget，校验会找不到文件。
+建议将命令明确成：
+cd "$EV/08-budget"
+sha256sum -c frozen-budget-snapshot.sha256
+或者明确使用绝对路径生成与验证回执。
+另一个封存顺序问题：最终报告生成晚于 MANIFEST 和 ZIP。
+§6.5 第 7 步、§7.2 的 g3_seal.sh 顺序目前是：
+最终泄漏扫描；
+生成 MANIFEST.sha256；
+生成 G3-evidence.zip；
+ZIP 成员扫描；
+生成最终报告。
+因此最终报告不在前面生成的 MANIFEST 和 ZIP 中。
+如果最终报告属于证据包，建议把它提前到 MANIFEST 之前生成。若明确设计为 ZIP 外文件，则必须在任务书中明确报告本身的独立 SHA-256 和交付位置，不能让读者误以为它已经被 ZIP 封存。
+这几处都属于封存实现的明确性问题，不需要改变 S13 的监督模式。
+P0-2：S1/S2 独立 block-file 与首因捕获
+设计修复通过
+这次的修订是有效的。
+此前的核心竞态是：
+S1 和 S2 共享一个 block.status；
+两者都使用 open(..., "w")；
+watcher 收到第一个事件后，读取文件之前可能已经被另一进程覆盖。
+v1.0.2 将其改成：
+监督来源
+独立文件
+首次快照
+S1
+block-s1.status
+first-cause-s1.snapshot
+S2
+block-s2.status
+first-cause-s2.snapshot
+结合正文给出的源码写入语义，每个监督进程仅写入一次后返回，且两个进程使用不同文件，因此不再存在 S1/S2 之间相互覆盖首因的路径。
+同时增加了：
+O_EXCL 首次快照；
+ts_mono_ns、source、mask、content、sha256；
+同来源重复写入冲突处理；
+IN_Q_OVERFLOW 和事件丢失处理；
+文件缺失或不可读处理；
+首因与监督日志交叉核对；
+捕获不完整时明确报告，不得声称首因完整。
+我接受这一设计。
+有一点执行时仍须注意：watcher 必须在 S1/S2 启动前完成目录监听，并确认监听已经建立，再允许监督流程继续。正文已有先于 watchdog 启动的要求，建议实现时把「inotify watch 已成功建立」也作为启动屏障条件，而不是仅仅确认 watcher 进程存在。
+本项不再要求修改 S1/S2 固定脚本 SHA，也不要求改变独立路径方案。
+P0-3：镜像清理按 S00 真实基线
+仍有一项阻塞
+我认可这次的主要改动：
+S00 记录 docker-image-baseline.txt 和 docker-image-baseline.json；
+S05 生成 new-vs-reused.json；
+基础镜像复用时必须保留；
+S12 按真实基线逐项对账；
+不再要求镜像集合无条件回到空集。
+但是，§6.4 和 §7.2 仍然写着：
+docker rmi bench-pilot-flagcmd/web_flag:g3（本次构建 → 必删）
+这里存在一个尚未封闭的情况：
+如果 S00 的镜像基线已经存在 bench-pilot-flagcmd/web_flag:g3，怎么办？
+目前任务书没有禁止这种情况。
+S06 使用 --load -t bench-pilot-flagcmd/web_flag:g3 构建时，可能覆盖已有 tag 的指向。S12 再无条件删除这个 tag，就可能删除 G3 开始前已有的资源引用。
+即使镜像内容不同，也不能因为 tag 名称相同就认为它属于本次 G3。
+最小修订建议：
+在 S00 增加一个明确的前置条件：
+检查 bench-pilot-flagcmd/web_flag:g3 是否已经存在于 S00 基线。
+如果存在，记录完整 Image ID、RepoDigests 和 Tag，进入 BLOCKED_CLEANUP 或独立的 BLOCKED_ENV，不得继续覆盖这个 tag。
+只有 S00 确认目标 tag 不存在，才允许 S06 使用该 tag。
+S12 删除本次构建创建的 tag，并核对其对应 Image ID。
+如果无法证明 tag 指向本次构建产物，进入 BLOCKED_CLEANUP，不得强制删除。
+这样才真正满足「不删除启动前已有资源」的原则。
+二、118/118 机械检查
+结果接受
+我接受：
+TOTAL=118
+PASS=118
+FAIL=0
+检查结果覆盖了三项 P0 的文字落点、文件路径、失败状态、终态顺序和版本标识。
+但它仍然不能代替真实执行语义验证，尤其不能证明：
+watcher 在实际运行环境中的 inotify 监听屏障已经正确建立；
+post-seal addendum 的哈希校验实际可用；
+目标镜像 tag 与启动前基线之间不存在覆盖冲突。
+118/118 不需要改写，但不能把它解释成实际执行测试通过。
+三、04 授权文本草案
+授权草案版本绑定通过
+我核对了 04：
+绑定 v1.0.2 文件名；
+绑定完整 SHA-256；
+绑定 64,209 B 文件大小；
+已清除 v1.0 和 v1.0.1 的旧版本表述；
+授权对象、执行步骤、禁止事项、范围限制均有明确说明；
+明确要求用户单独回复授权语句。
+绑定的 SHA-256：
+9a5846de297534ca009aafa30cbd4564d350a6f048e2a23f12263c2e8bc02bde
+04 可以作为未来用户授权确认的依据。上面 P0-1 的 addendum 哈希表达和 P0-3 的基线 tag 保护，属于任务书修订，不代表授权草案本身已经失效。
+四、最终裁定
+G3 任务书 v1.0.2
+TASKBOOK FINAL ACCEPTED
+暂缓签发
+已通过
+P0-1：封存后复核方案主体、冻结快照独立 SHA 回执。
+P0-2：S1/S2 独立 block-file 与首因捕获设计。
+118/118 机械检查结果。
+04 授权文本版本绑定与授权边界。
+最后需要修订
+P0-1：明确 addendum 自身 SHA 只放在独立 sidecar；明确 sha256sum -c 工作目录；澄清最终报告是否属于 ZIP/MANIFEST。
+P0-3：S00 必须禁止覆盖启动前已经存在的 bench-pilot-flagcmd/web_flag:g3。
+给 ZCode 的最小修订指令
+我建议出 v1.0.3 FINAL 候选，只修这两处：
+§3.7、§6.5、§7.2、§7.3：明确 addendum 哈希 sidecar 规则、快照校验工作目录、最终报告与 MANIFEST/ZIP 的归属顺序。
+§6.4、§6.5、§7.2、§九⑪：S00 检查目标 tag 是否已经存在；存在则阻断，不得覆盖；S12 只清理本次构建可证明归属的镜像。
+更新 02 落点对照、03 机械检查和 04 授权草案。
+提交准确 SHA-256、字节数和完整 FINAL。
+其余已经接受的章节不需要重新推倒。
+五、G3 执行授权状态
+G3 EXECUTION NOT AUTHORIZED
+继续保持
+当前仍不授权：
+Docker Engine 启动；
+镜像拉取或构建；
+容器启动；
+Flag Command 实际运行；
+Agent 或真实模型运行。
+04 仍然只是授权确认草案。即使后续任务书通过冻结审查，也必须等待你本人单独明确授权。
+本轮没有执行任何 G3、Docker Engine、镜像、容器、Agent 或模型操作。
+这次已经很接近了。尤其 P0-2 的设计，我认为已经从「事件发生后尽量抢读」变成了更有依据的独立单写者方案。现在剩下的主要是防止误删旧镜像，以及让证据封存的哈希和交付边界完全自洽。
